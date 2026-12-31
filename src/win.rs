@@ -30,6 +30,9 @@ impl Default for WNDCLASSW { fn default() -> Self { unsafe { std::mem::zeroed() 
 
 #[link(name = "user32")]
 extern "system" {
+    pub fn GetAncestor(a0: HWND, a1: u32) -> HWND;
+    pub fn SetFocus(a0: HWND) -> HWND;
+    pub fn AttachThreadInput(a0: u32, a1: u32, a2: i32) -> i32;
     pub fn IsClipboardFormatAvailable(a0: u32) -> i32;
     pub fn GetDC(a0: HWND) -> HDC;
     pub fn ReleaseDC(a0: HWND, a1: HDC) -> i32;

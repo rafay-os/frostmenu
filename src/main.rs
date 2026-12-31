@@ -3,6 +3,7 @@
 #![windows_subsystem = "windows"]
 #![allow(non_snake_case, clippy::upper_case_acronyms)]
 
+mod shell;
 mod win;
 
 use std::cell::{Cell, RefCell};
@@ -86,7 +87,7 @@ fn load_config() -> Config {
     c
 }
 
-fn root_items(cfg: &Config) -> Vec<Item> {
+fn root_items(cfg: &Config, desktop: bool) -> Vec<Item> {
     let has_files = unsafe { IsClipboardFormatAvailable(15) != 0 };
     let mut paste = item(0xE77F, "Paste", "Ctrl+V", Action::Paste);
     paste.enabled = has_files;
@@ -100,17 +101,23 @@ fn root_items(cfg: &Config) -> Vec<Item> {
             item(0xE8B7, "Folder", "", Action::NewFolder),
             item(0xE8A5, "Text document", "", Action::NewText),
         ])),
-        item(0xE890, "View", "", Action::Sub(vec![
-            item(0xE7B3, "Show / hide icons", "", Action::ToggleIcons),
-            sep(item(0xE711, "Quit FrostMenu", "", Action::Quit)),
-        ])),
+        item(0xE890, "View", "", Action::Sub(if desktop {
+            vec![
+                item(0xE7B3, "Show / hide icons", "", Action::ToggleIcons),
+                sep(item(0xE711, "Quit FrostMenu", "", Action::Quit)),
+            ]
+        } else {
+            vec![item(0xE711, "Quit FrostMenu", "", Action::Quit)]
+        })),
     ];
     for (n, (label, prog, args)) in cfg.custom.iter().enumerate() {
         let i = item(0xE734, label, "", Action::Run(prog.clone(), args.clone()));
         v.push(if n == 0 { sep(i) } else { i });
     }
-    v.push(sep(item(0xE7F4, "Display settings", "", Action::Settings("ms-settings:display"))));
-    v.push(item(0xE790, "Personalize", "", Action::Settings("ms-settings:personalization")));
+    if desktop {
+        v.push(sep(item(0xE7F4, "Display settings", "", Action::Settings("ms-settings:display"))));
+        v.push(item(0xE790, "Personalize", "", Action::Settings("ms-settings:personalization")));
+    }
     v.push(sep(item(0xE712, "More options", "Sort, etc.", Action::Native)));
     v
 }
@@ -133,11 +140,14 @@ struct App {
     menus: Vec<Menu>, // [0] = main menu, [1] = submenu
     scale: f32,
     click: POINT, // where the menu was opened
+    target: HWND, // the file list that was clicked
+    folder: String,
 }
 
 thread_local! {
     static APP: RefCell<App> = RefCell::new(App {
         cfg: load_config(), menus: vec![], scale: 1.0, click: POINT { x: 0, y: 0 },
+        target: null_mut(), folder: String::new(),
     });
     // Panel rectangles, readable by the mouse hook without borrowing APP.
     static RECTS: Cell<[RECT; 2]> = Cell::new([RECT::EMPTY; 2]);
@@ -423,15 +433,47 @@ unsafe fn close_from(app: &mut App, level: usize) {
 }
 
 unsafe fn open_at(p: POINT) {
+    close_all();
+    let target = WindowFromPoint(p);
+    let explorer = explorer_window(target);
+    // These calls talk to Explorer, which is not allowed from inside the mouse hook.
+    let folder = match explorer {
+        Some(window) if shell::on_background(p) => shell::folder_of(window),
+        Some(_) => None,
+        None => Some(desktop_dir()),
+    };
+    // A file, or a place that is not a real folder (This PC): give Windows the click.
+    let Some(folder) = folder else { return native_click(p) };
     APP.with_borrow_mut(|app| {
-        close_from(app, 0);
         app.cfg = load_config();
         app.click = p;
+        app.target = target;
+        app.folder = folder;
         app.scale = GetDpiForSystem() as f32 / 96.0;
-        let items = root_items(&app.cfg);
+        let items = root_items(&app.cfg, explorer.is_none());
         create_menu(app, items, p.x, p.y, p.x);
         RegisterHotKey(null_mut(), 1, 0, 0x1B); // Esc closes
     });
+}
+
+/// The File Explorer window that owns this file list, if it is one.
+unsafe fn explorer_window(mut h: HWND) -> Option<HWND> {
+    let mut in_view = false;
+    while !h.is_null() {
+        match class_of(h).as_str() {
+            "SHELLDLL_DefView" => in_view = true,
+            "CabinetWClass" => return in_view.then_some(h),
+            _ => {}
+        }
+        h = GetParent(h);
+    }
+    None
+}
+
+unsafe fn native_click(p: POINT) {
+    SetCursorPos(p.x, p.y);
+    mouse_event(0x0008, 0, 0, 0, MAGIC); // right down
+    mouse_event(0x0010, 0, 0, 0, MAGIC); // right up
 }
 
 unsafe fn close_all() {
@@ -490,9 +532,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize
                 }
             });
             if let Some(action) = chosen {
-                let click = APP.with_borrow(|a| a.click);
                 close_all();
-                run(action, click);
+                run(action);
             }
             return 0;
         }
@@ -509,27 +550,6 @@ unsafe fn class_of(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-/// The window that hosts the desktop icons.
-unsafe fn desktop_view() -> (HWND, HWND) {
-    let view = wide("SHELLDLL_DefView");
-    let progman = FindWindowW(wide("Progman").as_ptr(), null());
-    let v = FindWindowExW(progman, null_mut(), view.as_ptr(), null());
-    if !v.is_null() {
-        return (progman, v);
-    }
-    let mut w = null_mut();
-    loop {
-        w = FindWindowExW(null_mut(), w, wide("WorkerW").as_ptr(), null());
-        if w.is_null() {
-            return (progman, null_mut());
-        }
-        let v = FindWindowExW(w, null_mut(), view.as_ptr(), null());
-        if !v.is_null() {
-            return (w, v);
-        }
-    }
-}
-
 fn desktop_dir() -> String {
     let mut buf = [0u16; 260];
     unsafe { SHGetFolderPathW(null_mut(), 0x10, null_mut(), 0, buf.as_mut_ptr()) };
@@ -542,9 +562,39 @@ unsafe fn launch(file: &str, args: &str, dir: &str, show: i32) {
         wide(args).as_ptr(), wide(dir).as_ptr(), show);
 }
 
-unsafe fn ctrl_key(key: u8) {
-    let (top, _) = desktop_view();
-    SetForegroundWindow(top);
+/// The list's parent view, which understands the Refresh and icon commands.
+unsafe fn view_of(mut h: HWND) -> HWND {
+    while !h.is_null() && class_of(h) != "SHELLDLL_DefView" {
+        h = GetParent(h);
+    }
+    // With icons hidden the click lands on the desktop itself, beside the view.
+    if h.is_null() { desktop_view() } else { h }
+}
+
+/// The view that hosts the desktop icons.
+unsafe fn desktop_view() -> HWND {
+    let view = wide("SHELLDLL_DefView");
+    let progman = FindWindowW(wide("Progman").as_ptr(), null());
+    let mut v = FindWindowExW(progman, null_mut(), view.as_ptr(), null());
+    let mut w = null_mut();
+    while v.is_null() {
+        w = FindWindowExW(null_mut(), w, wide("WorkerW").as_ptr(), null());
+        if w.is_null() {
+            break;
+        }
+        v = FindWindowExW(w, null_mut(), view.as_ptr(), null());
+    }
+    v
+}
+
+/// Puts the keyboard focus on the clicked file list, then presses Ctrl + key.
+unsafe fn ctrl_key(target: HWND, key: u8) {
+    SetForegroundWindow(GetAncestor(target, 2));
+    let other = GetWindowThreadProcessId(target, null_mut());
+    let me = GetCurrentThreadId();
+    AttachThreadInput(me, other, 1);
+    SetFocus(target);
+    AttachThreadInput(me, other, 0);
     keybd_event(0x11, 0, 0, 0);
     keybd_event(key, 0, 0, 0);
     keybd_event(key, 0, 2, 0);
@@ -552,8 +602,8 @@ unsafe fn ctrl_key(key: u8) {
 }
 
 /// Creates "name", "name (2)", ... without ever overwriting anything.
-fn create_new(name: &str, ext: &str, folder: bool) {
-    let dir = std::path::PathBuf::from(desktop_dir());
+fn create_new(parent: &str, name: &str, ext: &str, folder: bool) {
+    let dir = std::path::PathBuf::from(parent);
     for n in 1..100 {
         let suffix = if n == 1 { String::new() } else { format!(" ({n})") };
         let path = dir.join(format!("{name}{suffix}{ext}"));
@@ -569,30 +619,24 @@ fn create_new(name: &str, ext: &str, folder: bool) {
     }
 }
 
-unsafe fn run(action: Action, click: POINT) {
-    let desk = desktop_dir();
+unsafe fn run(action: Action) {
+    let (click, target, dir) = APP.with_borrow(|a| (a.click, a.target, a.folder.clone()));
     match action {
         Action::Refresh => {
-            let (_, v) = desktop_view();
-            PostMessageW(v, 0x0111, 0x7103, 0);
+            PostMessageW(view_of(target), 0x0111, 0x7103, 0);
         }
         Action::ToggleIcons => {
-            let (_, v) = desktop_view();
-            PostMessageW(v, 0x0111, 0x7402, 0);
+            PostMessageW(view_of(target), 0x0111, 0x7402, 0);
         }
-        Action::Paste => ctrl_key(b'V'),
-        Action::Undo => ctrl_key(b'Z'),
-        Action::Code => launch("cmd.exe", "/c code .", &desk, 0),
-        Action::Terminal => launch("cmd.exe", "", &desk, 1),
-        Action::NewFolder => create_new("New folder", "", true),
-        Action::NewText => create_new("New Text Document", ".txt", false),
+        Action::Paste => ctrl_key(target, b'V'),
+        Action::Undo => ctrl_key(target, b'Z'),
+        Action::Code => launch("cmd.exe", "/c code .", &dir, 0),
+        Action::Terminal => launch("cmd.exe", "", &dir, 1),
+        Action::NewFolder => create_new(&dir, "New folder", "", true),
+        Action::NewText => create_new(&dir, "New Text Document", ".txt", false),
         Action::Settings(uri) => launch(uri, "", "", 1),
-        Action::Run(prog, args) => launch(&prog, &args, &desk, 1),
-        Action::Native => {
-            SetCursorPos(click.x, click.y);
-            mouse_event(0x0008, 0, 0, 0, MAGIC); // right down
-            mouse_event(0x0010, 0, 0, 0, MAGIC); // right up
-        }
+        Action::Run(prog, args) => launch(&prog, &args, &dir, 1),
+        Action::Native => native_click(click),
         Action::Quit => PostQuitMessage(0),
         Action::Sub(_) => {}
     }
@@ -648,7 +692,9 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
                 let inside = OPEN.get() && RECTS.get().iter().any(|r| r.contains(e.pt));
                 if !inside {
                     let shift = GetAsyncKeyState(0x10) < 0;
-                    if msg == 0x0204 && !shift && on_empty_desktop(e.pt) {
+                    if msg == 0x0204
+                        && !shift
+                        && (on_empty_desktop(e.pt) || explorer_window(WindowFromPoint(e.pt)).is_some()) {
                         SWALLOW_UP.set(true);
                         return 1;
                     }
@@ -669,6 +715,7 @@ fn main() {
             return; // already running
         }
         SetProcessDpiAwarenessContext(-4);
+        shell::init();
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: GetModuleHandleW(null()),
