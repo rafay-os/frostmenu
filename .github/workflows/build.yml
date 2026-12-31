@@ -1,0 +1,21 @@
+name: Build setup.exe
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile
+        run: cargo build --release
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+      - name: Make installer
+        run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer.iss'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FrostMenu-setup
+          path: output/FrostMenu-setup.exe
