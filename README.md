@@ -6,7 +6,7 @@ A small frosted-glass desktop right-click menu for Windows 10/11. Rust, no exter
 1. Install Rust from https://rustup.rs (accept the Visual Studio Build Tools it asks for).
 2. In this folder run:  cargo build --release
 3. Copy menu.ini next to target\release\frostmenu.exe
-4. Run frostmenu.exe, then right-click empty desktop space.
+4. Run frostmenu.exe, then right-click empty space on the desktop or in a File Explorer folder.
 
 ## Use
 - Shift + right-click, or "More options": the normal Windows menu.
